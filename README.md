@@ -1,6 +1,6 @@
-# dbt on AWS Glue with Airflow and GitHub Actions CI/CD
+# dbt on AWS Glue with Airflow and GitHub Actions
 
-End-to-end setup guide (Windows + PowerShell + Docker Desktop). It covers a dbt project that reads raw CSV data from S3 through the Glue Data Catalog, transforms it with Spark on AWS Glue Interactive Sessions, is orchestrated by Airflow, and is tested and deployed through GitHub Actions.
+End-to-end setup guide (Windows + PowerShell + Docker Desktop). It covers a dbt project that reads raw CSV data from S3 through the Glue Data Catalog, transforms it with Spark on AWS Glue Interactive Sessions, is orchestrated by Airflow, and is validated by GitHub Actions.
 
 ## Contents
 
@@ -14,7 +14,7 @@ End-to-end setup guide (Windows + PowerShell + Docker Desktop). It covers a dbt 
 8. [Optional: Iceberg](#8-optional-iceberg)
 9. [Git and GitHub](#9-git-and-github)
 10. [Airflow in Docker](#10-airflow-in-docker)
-11. [CI/CD with GitHub Actions](#11-cicd-with-github-actions)
+11. [GitHub Actions CI](#11-github-actions-ci)
 12. [Daily workflow](#12-daily-workflow)
 13. [Troubleshooting](#13-troubleshooting)
 14. [Cost and cleanup](#14-cost-and-cleanup)
@@ -38,22 +38,22 @@ The S3 bucket, Glue databases, Athena and the Glue session role must all be in t
 ```
 S3 raw CSV  ->  Glue Data Catalog (raw_db)
                       |
-   dbt (dbt-glue adapter) -> Glue Interactive Session (Spark) -> S3 /dbt/ + Glue DB (dbt_dev / dbt_ci_pr_N / dbt_prod)
+   dbt (dbt-glue adapter) -> Glue Interactive Session (Spark) -> S3 /dbt/ + Glue DB (dbt_dev)
                       ^
         Airflow (Docker) runs dbt build on a schedule
                       ^
-   GitHub Actions: CI on pull requests, CD on merge to main
+   GitHub Actions: parse dbt and validate/build the Airflow image
 ```
 
 dbt does not process data itself. It compiles SQL and sends it to Spark on Glue. Airflow only schedules dbt commands.
 
-Three environments, separated by Glue database (schema) name:
+The local/Airflow target and the CI validation mode are separate:
 
 | Environment | Who runs it | Glue database |
 |---|---|---|
 | dev | you, from your laptop | `dbt_dev` |
-| ci | GitHub Actions, per pull request | `dbt_ci_pr_<N>` (temporary) |
-| prod | Airflow | `dbt_prod` |
+| ci | GitHub Actions | Parse-only; no Glue database or AWS credentials |
+| dev | Airflow | `dbt_dev` |
 
 ---
 
@@ -704,182 +704,28 @@ Stop everything with `docker compose down` when you finish.
 
 ---
 
-## 11. CI/CD with GitHub Actions
+## 11. GitHub Actions CI
 
-### 11.1 Let GitHub assume an AWS role (OIDC, no stored keys)
+The workflow in `.github/workflows/ci.yml` runs for pull requests to `main`,
+pushes to `main`, and manual runs from the Actions tab. It:
 
-1. **IAM -> Identity providers -> Add provider**: type OpenID Connect, URL `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
-2. **IAM -> Roles -> Create role -> Custom trust policy**, name `GitHubActionsDbtRole`:
+- installs the pinned dbt Core and Glue adapter versions;
+- installs dbt packages, then parses the project;
+- uses a temporary parse-only profile, so CI does not need AWS credentials or
+  create Glue sessions/tables;
+- checks the Airflow DAG Python and YAML syntax, validates Docker Compose, and
+  builds the custom Airflow image.
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [{
-    "Effect": "Allow",
-    "Principal": {
-      "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
-    },
-    "Action": "sts:AssumeRoleWithWebIdentity",
-    "Condition": {
-      "StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
-      "StringLike":   {"token.actions.githubusercontent.com:sub": "repo:<GITHUB_USER>/<REPO>:*"}
-    }
-  }]
-}
-```
+No GitHub secrets or AWS IAM setup is needed for these checks. To require the
+workflow before merging, open **Settings -> Branches** (or **Rules -> Rulesets**),
+add a rule for `main`, and require the **dbt validation** and **Airflow validation**
+status checks.
 
-The `sub` condition restricts the role to your repository. Do not skip it.
-
-3. Inline permissions for that role:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {"Effect": "Allow", "Action": "glue:*", "Resource": "*"},
-    {"Effect": "Allow", "Action": "iam:PassRole",
-     "Resource": "arn:aws:iam::<ACCOUNT_ID>:role/AWSglueservicerolefordbt"},
-    {"Effect": "Allow",
-     "Action": ["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:ListBucket"],
-     "Resource": ["arn:aws:s3:::<BUCKET>","arn:aws:s3:::<BUCKET>/*"]}
-  ]
-}
-```
-
-4. In GitHub: **Settings -> Secrets and variables -> Actions**
-   - Secret `AWS_CI_ROLE_ARN` = ARN of `GitHubActionsDbtRole`
-   - Secret `DBT_GLUE_ROLE_ARN` = ARN of `AWSglueservicerolefordbt`
-   - Variable `DBT_BUCKET` = `<BUCKET>`
-
-### 11.2 CI: runs on every pull request
-
-`.github/workflows/ci.yml`
-
-```yaml
-name: dbt-ci
-
-on:
-  pull_request:
-    branches: [main]
-
-permissions:
-  id-token: write
-  contents: read
-
-concurrency:
-  group: dbt-ci-${{ github.event.number }}
-  cancel-in-progress: true
-
-env:
-  DBT_PROFILES_DIR: ${{ github.workspace }}/dbtbyaravind
-  DBT_GLUE_ROLE_ARN: ${{ secrets.DBT_GLUE_ROLE_ARN }}
-  DBT_BUCKET: ${{ vars.DBT_BUCKET }}
-  DBT_SCHEMA: dbt_ci_pr_${{ github.event.number }}
-
-jobs:
-  ci:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - run: pip install -r requirements.txt
-
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
-          aws-region: us-east-1
-
-      - name: Install packages and parse
-        working-directory: dbtbyaravind
-        run: |
-          dbt deps
-          dbt parse
-
-      - name: Build into temporary CI schema
-        working-directory: dbtbyaravind
-        run: dbt build
-
-      - name: Drop CI schema and files
-        if: always()
-        run: |
-          aws glue delete-database --name "$DBT_SCHEMA" || true
-          aws s3 rm "s3://$DBT_BUCKET/dbt/$DBT_SCHEMA/" --recursive || true
-```
-
-- `DBT_PROFILES_DIR` is an **absolute** path (`github.workspace`). A relative path would resolve against `working-directory` and break.
-- `dbt parse` fails fast on syntax and `ref()` errors at no Glue cost.
-- `dbt build` runs seeds, models, snapshots and tests in DAG order in an isolated database.
-- The cleanup step runs even when the build fails.
-- Make CI mandatory: **Settings -> Branches -> Add branch protection rule** for `main`, enable "Require a pull request" and "Require status checks to pass".
-
-Cost: each CI run starts a Glue session and builds all models. Once the project grows, move to slim CI by saving the prod `manifest.json` and running `dbt build --select state:modified+ --defer --state <dir>`.
-
-### 11.3 CD: runs on merge to main
-
-`.github/workflows/cd.yml`
-
-```yaml
-name: dbt-cd
-
-on:
-  push:
-    branches: [main]
-
-permissions:
-  id-token: write
-  contents: read
-
-env:
-  DBT_PROFILES_DIR: ${{ github.workspace }}/dbtbyaravind
-  DBT_GLUE_ROLE_ARN: ${{ secrets.DBT_GLUE_ROLE_ARN }}
-  DBT_BUCKET: ${{ vars.DBT_BUCKET }}
-  DBT_SCHEMA: dbt_prod
-
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-      - run: pip install -r requirements.txt
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
-          aws-region: us-east-1
-
-      - name: Parse project with prod settings
-        working-directory: dbtbyaravind
-        run: |
-          dbt deps
-          dbt parse
-
-      - name: Publish project and manifest to S3
-        run: |
-          aws s3 sync dbtbyaravind "s3://$DBT_BUCKET/deploy/dbtbyaravind/" \
-            --exclude "target/*" --exclude "logs/*" --exclude "dbt_packages/*" --delete
-          aws s3 cp dbtbyaravind/target/manifest.json "s3://$DBT_BUCKET/artifacts/prod/manifest.json"
-```
-
-A GitHub runner cannot push code into Docker on your laptop. With the bind mount in section 10, Airflow runs whatever is in your local checkout, so deploying locally means `git pull` on the `main` branch. The S3 copy exists for an Airflow that runs elsewhere (for example EC2) and for slim CI.
-
-Where Airflow runs:
-
-| Option | Notes |
-|---|---|
-| Local Docker | free, ideal for learning, runs only while your PC is on |
-| EC2 + Docker Compose | cheap, always on, can use an instance role instead of keys |
-| MWAA | managed but costs several hundred dollars per month at the smallest size, and installing `dbt-glue` there is awkward |
-
-Action versions (`actions/checkout@v4`, `actions/setup-python@v5`, `aws-actions/configure-aws-credentials@v4`) change over time. Check the marketplace pages for newer major versions.
+This workflow is validation, not deployment: a GitHub runner cannot update the
+bind-mounted checkout on your local Airflow Docker installation. For local use,
+merge the pull request and run `git pull` in the project directory. Deploying to a
+remote Airflow host or publishing to S3 should be added only after choosing that
+target and its narrowly scoped credentials/permissions.
 
 ---
 
@@ -892,9 +738,9 @@ Action versions (`actions/checkout@v4`, `actions/setup-python@v5`, `aws-actions/
 cd dbtbyaravind
 
 git switch -c feature/my-change      # work on a branch
-dbt build --select my_model+         # test locally in dbt_dev
+dbt build --select my_model+         # run locally in dbt_dev
 git add . ; git commit -m "..." ; git push -u origin feature/my-change
-# open PR -> CI builds in dbt_ci_pr_N -> merge -> CD publishes -> Airflow runs prod
+# open PR -> GitHub Actions validates -> merge -> pull changes into local checkout
 ```
 
 Useful commands: `dbt debug`, `dbt parse`, `dbt compile`, `dbt run --select <model>`, `dbt test`, `dbt seed`, `dbt snapshot`, `dbt build`, `dbt docs generate`, `dbt source freshness`.
